@@ -19,6 +19,7 @@
 #include <windows.h>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 
 namespace mtr::log { void info(const char* fmt, ...); }
 
@@ -103,6 +104,24 @@ static const Level kLevels[] = {
 const Level* levels(size_t* out_count) {
     if (out_count) *out_count = sizeof(kLevels) / sizeof(kLevels[0]);
     return kLevels;
+}
+
+// strict-membership test against the kLevels table. Used by
+// coop/level/level_hook to distinguish "this is a level name" from
+// "this is a screen name" calls into state_machine_set_next_state, since
+// the engine's setter is overloaded for both. Coop broadcast and client-
+// side suppression only fire when the argument is a level name.
+//
+// Matching is exact-byte-equal vs `Level::name`. Case-sensitive: the
+// engine's WorldDatabase.txt is case-sensitive and the kLevels table
+// reproduces those exact spellings (e.g. `a1_SubBasement3` vs
+// `a1_subbasement`).
+bool is_level_name(const char* name) {
+    if (!name || !*name) return false;
+    for (const auto& lv : kLevels) {
+        if (std::strcmp(name, lv.name) == 0) return true;
+    }
+    return false;
 }
 
 } // namespace mtr::level_select

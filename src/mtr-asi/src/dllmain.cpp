@@ -24,6 +24,7 @@ namespace mtr::widget_probe   { bool install(); void arm(int); }
 namespace mtr::coop_spawn_probe { bool install(); }
 namespace mtr::coop::controlmapper_dev { bool install(); }
 namespace mtr::coop::per_entity_tick_hook { bool install(); }
+namespace mtr::coop::level_hook { bool install(); }
 namespace mtr::protagonist_registry { bool install(); }
 namespace mtr::coop_vibrate_route      { bool install(); }
 namespace mtr::coop::dual_launch       { void install(); }
@@ -123,6 +124,12 @@ static DWORD WINAPI mtr_init(LPVOID) {
     // retired after 3600-frame orphan-soak validation with and
     // without filter showed route alone is sufficient.
     mtr::coop_vibrate_route::install();
+    // level_hook — PRE-hook the engine's universal level-change setter
+    // (state_machine_set_next_state @ 0x524380) so the coop manager learns
+    // about every level transition. Install BEFORE MtrPlayerManager so the
+    // manager's install() can wire its load-start/load-complete callbacks
+    // into an already-armed hook.
+    mtr::coop::level_hook::install();
     // MtrPlayerManager — the parallel-class registry
     // per MTA's CClientPlayerManager. Owns MtrRemotePlayer wrappers. No
     // networking yet; the manager wraps engine_wilbur as the local player
@@ -144,15 +151,37 @@ static DWORD WINAPI mtr_init(LPVOID) {
             using namespace mtr::coop::net;
             PacketHeader hdr{};
             if (!parse_header(bytes, len, hdr)) return false;
-            if (static_cast<PacketType>(hdr.type) != PacketType::PoseSnapshot) {
-                // Unknown packet type for this protocol version. Drop;
-                // future packet types append values, never reuse.
-                return false;
+            switch (static_cast<PacketType>(hdr.type)) {
+                case PacketType::PoseSnapshot: {
+                    PoseSnapshotBody body{};
+                    if (!parse_pose_snapshot(bytes, len, body)) return false;
+                    mtr::coop::MtrPlayerManager::instance().on_remote_packet(body);
+                    return true;
+                }
+                case PacketType::InputSnapshot: {
+                    InputSnapshotBody body{};
+                    if (!parse_input_snapshot(bytes, len, body)) return false;
+                    mtr::coop::MtrPlayerManager::instance().on_remote_input(body);
+                    return true;
+                }
+                case PacketType::LevelTransition: {
+                    LevelTransitionBody body{};
+                    if (!parse_level_transition(bytes, len, body)) return false;
+                    mtr::coop::MtrPlayerManager::instance()
+                        .on_remote_level_transition(body);
+                    return true;
+                }
+                case PacketType::LevelTransitionAck: {
+                    LevelTransitionAckBody body{};
+                    if (!parse_level_transition_ack(bytes, len, body)) return false;
+                    mtr::coop::MtrPlayerManager::instance()
+                        .on_remote_level_transition_ack(body);
+                    return true;
+                }
             }
-            PoseSnapshotBody body{};
-            if (!parse_pose_snapshot(bytes, len, body)) return false;
-            mtr::coop::MtrPlayerManager::instance().on_remote_packet(body);
-            return true;
+            // Unknown packet type for this protocol version. Drop;
+            // future packet types append values, never reuse.
+            return false;
         });
     mtr::coop::net::NetSession::instance().install();
     // Seed default per-screen UI aspect rules so the "Auto from rules" path in

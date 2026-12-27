@@ -34,7 +34,9 @@
 #pragma once
 
 #include <cstdint>
+#include <mutex>
 
+#include "mtr/coop/input/controlmapper_dev.h"
 #include "mtr/interp.h"
 
 namespace mtr::coop {
@@ -120,6 +122,91 @@ public:
     uint16_t last_time_ctx() const noexcept { return m_last_time_ctx; }
     void     update_time_ctx(uint16_t tc) noexcept { m_last_time_ctx = tc; }
 
+    // input replication. MTA precedent:
+    //   CClientPlayer keysync buffer → applied once per sim frame in
+    //   CClientPad::ApplyPuresyncData. We mirror the deferred-queue
+    //   pattern so multiple recvs between sim frames don't corrupt the
+    //   engine's prev/curr edge-detect cycle.
+    //
+    // set_pending_input — called from the recv thread (NetSession's
+    //   recv callback). Last-wins: a second snapshot before the sim
+    //   thread drains overwrites the first. Bumps m_input_recvs for
+    //   diagnostics.
+    //
+    // drain_pending_input — called from the sim thread inside the
+    //   per_entity_tick_hook PRE for the orphan, immediately BEFORE
+    //   swap_to_player(idx>=1). On success, writes the state through
+    //   controlmapper_dev::write_p2_state and returns true. Returns
+    //   false if no pending state is available (orphan ticks with
+    //   whatever dev_p2 already holds — either idle state from the
+    //   zero-state shim, or the previous frame's state).
+    //
+    // Threading: m_input_mu protects m_pending_input and m_has_pending.
+    // The mutex is local to this wrapper (not the manager mutex), so
+    // recv-thread writes don't compete with the manager's m_mu held by
+    // the sim thread during do_pulse. The wrapper's lifetime is owned
+    // by the manager — unregister destroys the wrapper inside m_mu, so
+    // a recv-thread set_pending_input on a torn-down wrapper is not
+    // possible (the manager's recv path looks up the wrapper under
+    // m_mu and won't find a destroyed one).
+    // `time_ctx` is the per-stream sequence counter for input. The
+    // wrapper drops a snapshot whose time_ctx is modular-stale relative
+    // to the last one it accepted, so a delayed UDP datagram doesn't
+    // overwrite a fresher pending state. Returns true if accepted,
+    // false if dropped.
+    bool set_pending_input(uint16_t time_ctx,
+                           const uint8_t buttons[18],
+                           const float   analogs[4]);
+    bool drain_pending_input();
+
+    uint64_t input_recvs()   const noexcept { return m_input_recvs; }
+    uint64_t input_applied() const noexcept { return m_input_applied; }
+
+    // per-peer level-transition ACK state. The host stamps
+    // `m_acked_counter` for each remote wrapper from the recv thread
+    // when a LevelTransitionAck arrives whose counter matches the
+    // currently-pending transition (MTA's `startCounter` invariant from
+    // CResource.cpp:367). Used by the host's do_pulse to gate outbound
+    // pose/input emission to peers who have not yet caught up to the
+    // current level. Init = 0xFFFF ("never ACKed"); on a fresh
+    // transition the manager calls reset_acked_counter() to re-arm.
+    uint16_t acked_counter() const noexcept { return m_acked_counter; }
+    void     set_acked_counter(uint16_t v) noexcept { m_acked_counter = v; }
+    void     reset_acked_counter() noexcept { m_acked_counter = 0xFFFF; }
+
+    // clear engine_entity without driving teardown. Called
+    // from MtrPlayerManager when a level-change event tells us the
+    // engine has destroyed (or is about to destroy) every entity in the
+    // current level. Without this, the wrapper's `m_engine_entity`
+    // would become a dangling pointer the next time anything called
+    // `engine_entity()` and dereffed it. MTA's analogue lives at
+    // CClientGame::GameObjectDestructHandler (CClientGame.cpp:4993):
+    // when the engine yanks an entity, the wrapper's pool slot is
+    // cleared so subsequent lookups return null instead of pointing
+    // into freed memory.
+    //
+    // Sets `m_engine_entity = nullptr` and `m_owns_engine = false`. The
+    // owns_engine flip is critical: without it, manager unregister
+    // would later call destroy_engine_entity_seh which executes the
+    // engine vtable deleter on a null/freed pointer (engine vtable
+    // deleter is already gone with the entity).
+    //
+    // Also clears m_interp_enabled. Without this, the next do_pulse
+    // on the (still-alive) wrapper would walk past the m_interp_enabled
+    // guard, hit the m_engine_entity-null check, and burn a cycle
+    // returning early every tick until rebind.
+    void invalidate_engine_entity() noexcept;
+
+    // pair to invalidate_engine_entity. Called by
+    // MtrPlayerManager::register_remote when an existing invalidated
+    // wrapper (from a prior level's release) is being re-attached to
+    // a fresh engine entity that just spawned on the new level. Re-
+    // enables interp; does NOT reset acked_counter or any other
+    // protocol-level state because those persist across the rebind
+    // (the host's ACK rendezvous is the whole point of preserving
+    // the wrapper).
+    void rebind_engine_entity(void* engine_entity, bool owns_engine) noexcept;
+
     bool     interp_enabled() const noexcept { return m_interp_enabled; }
     void     set_interp_enabled(bool on) noexcept { m_interp_enabled = on; }
     uint64_t interp_writes()  const noexcept { return m_interp_writes; }
@@ -177,6 +264,27 @@ private:
     // value 0) is treated as fresh via the modular comparison in
     // on_remote_packet: (uint16_t)(0 - 0xFFFF) = 1 < 32768 → accepted.
     uint16_t                m_last_time_ctx  = 0xFFFF;
+
+    // pending input snapshot. Recv thread writes (under
+    // m_input_mu); sim thread drains exactly once per orphan tick.
+    // Last-wins: a second recv overwrites the first if the sim hasn't
+    // drained yet. See set_pending_input / drain_pending_input.
+    mutable std::mutex                          m_input_mu;
+    mtr::coop::controlmapper_dev::P2InputState  m_pending_input{};
+    bool                                        m_has_pending    = false;
+    uint16_t                                    m_last_input_ctx = 0xFFFF;
+    uint64_t                                    m_input_recvs    = 0;
+    uint64_t                                    m_input_applied  = 0;
+
+    // last-ACKed level-transition counter for this peer.
+    // 0xFFFF = no ACK yet observed. Single writer (manager recv path
+    // for the host, OR manager sim-thread reset for both peers when a
+    // new transition begins). Read by host's do_pulse outside m_mu —
+    // a stale read is harmless because emission is per-pulse anyway.
+    // No atomic needed because the only writer outside m_mu is the
+    // recv-thread bridge, which acquires m_mu before calling
+    // set_acked_counter (same lock-order pattern as set_pending_input).
+    uint16_t                                    m_acked_counter  = 0xFFFF;
 };
 
 } // namespace mtr::coop

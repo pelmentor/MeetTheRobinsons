@@ -4,6 +4,8 @@
 #include "mtr/coop/remote_player_manager.h"
 #include "mtr/coop/remote_player.h"
 #include "mtr/coop/engine_player.h"
+#include "mtr/coop/input/controlmapper_dev.h"
+#include "mtr/coop/level/level_hook.h"
 #include "mtr/coop/net/net_session.h"
 #include "mtr/coop/net/remote_pose_packet.h"
 #include "mtr/coop_spawn_probe.h"
@@ -13,6 +15,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 
 namespace mtr::log { void info(const char* fmt, ...); }
@@ -47,8 +50,18 @@ bool MtrPlayerManager::install() {
         }
     }
     if (first_time) {
-        mtr::log::info("[mtr_player_manager] install: ready (Phase 1 skeleton,"
-                       " no networking yet)");
+        // wire engine load lifecycle callbacks. The hooks
+        // themselves were installed earlier in dllmain (level_hook::
+        // install). The callbacks are static delegates so the function-
+        // pointer surface in level_hook stays free of class types.
+        // Idempotent: calling set_*_callback a second time just replaces
+        // the existing pointer.
+        mtr::coop::level_hook::set_load_start_callback(
+            &MtrPlayerManager::on_load_start_static);
+        mtr::coop::level_hook::set_load_complete_callback(
+            &MtrPlayerManager::on_load_complete_static);
+        mtr::log::info("[mtr_player_manager] install: ready; level_hook "
+                       "callbacks wired (Phase 2.1)");
     }
     return true;
 }
@@ -127,6 +140,7 @@ MtrRemotePlayer* MtrPlayerManager::register_remote(void* engine_entity) {
     std::size_t count_snap = 0, map_snap = 0;
     bool created = false;
 
+    bool rebound = false;
     {
         std::scoped_lock lk(m_mu);
         if (auto* existing = by_engine_entity_locked(engine_entity)) {
@@ -141,16 +155,52 @@ MtrRemotePlayer* MtrPlayerManager::register_remote(void* engine_entity) {
         } else {
             id = m_next_player_id++;
         }
-        auto up = std::unique_ptr<MtrRemotePlayer>(
-            new MtrRemotePlayer(id, MtrRemotePlayer::Role::Remote,
-                                engine_entity, /*owns_engine=*/true));
-        raw = up.get();
-        // Vector-first insertion order (see register_local).
-        m_players.push_back(std::move(up));
-        m_by_engine[engine_entity] = raw;
-        count_snap = m_players.size();
-        map_snap = m_by_engine.size();
-        created = true;
+
+        // wrapper-survives-level-change pattern. If we
+        // already have a Remote wrapper for this id but its engine
+        // pointer was invalidated by the prior on_load_start (engine
+        // tore the level down), REBIND it instead of creating a new
+        // wrapper. The MTA analogue is the streamer re-creating the
+        // engine ped under the existing CClientPed wrapper on dim-
+        // return (CClientStreamer.cpp:196-221). Without this, the old
+        // wrapper would stay zombie-orphaned in m_players and the new
+        // wrapper would shadow it under the same player_id — only the
+        // first-pushed would be reached by by_player_id_locked, which
+        // is the wrong one (acked_counter state lives on the old).
+        if (auto* invalidated = by_player_id_locked(id)) {
+            if (invalidated->role() == MtrRemotePlayer::Role::Remote
+                && invalidated->engine_entity() == nullptr) {
+                invalidated->rebind_engine_entity(engine_entity,
+                                                   /*owns_engine=*/true);
+                m_by_engine[engine_entity] = invalidated;
+                raw = invalidated;
+                rebound = true;
+                count_snap = m_players.size();
+                map_snap   = m_by_engine.size();
+            }
+        }
+
+        if (!rebound) {
+            auto up = std::unique_ptr<MtrRemotePlayer>(
+                new MtrRemotePlayer(id, MtrRemotePlayer::Role::Remote,
+                                    engine_entity, /*owns_engine=*/true));
+            raw = up.get();
+            // Vector-first insertion order.
+            m_players.push_back(std::move(up));
+            m_by_engine[engine_entity] = raw;
+            count_snap = m_players.size();
+            map_snap = m_by_engine.size();
+            created = true;
+        }
+    }
+
+    if (rebound) {
+        mtr::log::info("[mtr_player_manager] register_remote: REBIND id=%u "
+                       "entity=%p (existing wrapper preserved across level "
+                       "change; count=%zu, map=%zu)",
+                       static_cast<unsigned>(id), engine_entity,
+                       count_snap, map_snap);
+        return raw;
     }
 
     if (created) {
@@ -182,6 +232,17 @@ MtrRemotePlayer* MtrPlayerManager::by_player_id_locked(uint8_t id) {
 bool MtrPlayerManager::has_remote_locked() const {
     for (const auto& up : m_players) {
         if (up && up->role() == MtrRemotePlayer::Role::Remote) return true;
+    }
+    return false;
+}
+
+bool MtrPlayerManager::has_live_remote_locked() const {
+    for (const auto& up : m_players) {
+        if (up
+            && up->role() == MtrRemotePlayer::Role::Remote
+            && up->engine_entity() != nullptr) {
+            return true;
+        }
     }
     return false;
 }
@@ -230,6 +291,56 @@ uint64_t MtrPlayerManager::pulse_count() const {
 }
 
 void MtrPlayerManager::do_pulse() {
+    // drain any client-side pending remote apply FIRST,
+    // before anything else this tick. The recv thread parked
+    // (level_name, counter) under m_mu; we snapshot under the lock and
+    // call level_hook::apply_remote_transition outside the lock so the
+    // engine setter trampoline (which runs callbacks synchronously
+    // back into THIS manager via on_load_start_static) doesn't
+    // re-enter m_mu under itself.
+    //
+    // No outbound gate: pose+input continue to flow during the apply
+    // tick. Per MTA precedent (no mid-session pause; gameplay packets
+    // flow continuously, rendezvous is per-event ACK matching), a one-
+    // pulse pose/input emission for a wilbur whose engine entity is
+    // about to be torn down is harmless — the receiver's interp buffer
+    // absorbs it, and the next pulse's emission reflects the post-
+    // teardown state cleanly.
+    {
+        bool     need_apply    = false;
+        char     apply_name[32]{};
+        uint16_t apply_counter = 0;
+        {
+            std::scoped_lock lk(m_mu);
+            if (m_pending_remote_apply) {
+                m_pending_remote_apply = false;
+                std::strncpy(apply_name, m_pending_remote_apply_level,
+                             sizeof(apply_name) - 1);
+                apply_name[sizeof(apply_name) - 1] = '\0';
+                apply_counter = m_pending_remote_apply_counter;
+                need_apply    = true;
+                // Pin the counter for on_load_complete's ACK. The recv
+                // thread can update m_last_remote_counter at any moment;
+                // on_load_complete must NOT use that — it would race
+                // against a fresh transition arriving mid-apply (the
+                // ACK would refer to the counter that never had its
+                // engine setter run on this client).
+                m_apply_in_flight         = true;
+                m_apply_in_flight_counter = apply_counter;
+            }
+        }
+        if (need_apply) {
+            mtr::coop::level_hook::apply_remote_transition(apply_name);
+            // apply_remote_transition's setter trampoline returns
+            // synchronously after firing on_load_start_static and
+            // on_load_complete_static — both already ran by the time
+            // we get here. Clear the in-flight pin so future pose/
+            // input recvs don't accidentally read a stale counter.
+            std::scoped_lock lk(m_mu);
+            m_apply_in_flight = false;
+        }
+    }
+
     // Auto-orphan-spawn-on-session.
     //
     // When all four conditions hold, fire try_spawn_p2() to materialise an
@@ -277,7 +388,13 @@ void MtrPlayerManager::do_pulse() {
             bool need_spawn = false;
             {
                 std::scoped_lock lk(m_mu);
-                need_spawn = !has_remote_locked();
+                // Use the LIVE-form check. A wrapper that
+                // survived a level change (engine_entity == nullptr)
+                // counts as "needs spawn" — register_remote rebinds
+                // it instead of creating a new one. Without this, the
+                // auto-spawn path never fires post-level-change because
+                // the invalidated wrapper still satisfies has_remote.
+                need_spawn = !has_live_remote_locked();
             }
             if (need_spawn && mtr::coop_spawn_probe::is_in_gameplay()) {
                 // try_spawn_p2 logs its own diagnostic on the result; we
@@ -363,7 +480,115 @@ void MtrPlayerManager::do_pulse() {
     // m_mu held (reviewer P3 mitigation at root: lock-free send path).
     // The wire id is session-determined via NetSession; the time_ctx is
     // a sim-thread-only modular counter on the manager (no lock needed).
+    //
+    // snapshot the pending-transition state under m_mu in
+    // one critical section. The host retransmits LevelTransition each
+    // pulse until every remote ACKs; the rest of do_pulse below emits
+    // pose+input as usual (no global gate — per MTA, gameplay packets
+    // flow during transitions; ACK rendezvous is per-event).
     auto& net = mtr::coop::net::NetSession::instance();
+    bool     pending_tx_snap         = false;
+    uint16_t tx_counter_snap         = 0;
+    char     tx_level_snap[32]       = {};
+    bool     all_acked_snap          = false;
+    bool     retransmit_exhausted    = false;
+    bool     log_fully_acked         = false;
+    bool     log_retransmit_giveup   = false;
+    {
+        std::scoped_lock lk(m_mu);
+        pending_tx_snap = m_pending_transition;
+        if (pending_tx_snap) {
+            tx_counter_snap = m_transition_counter;
+            std::strncpy(tx_level_snap, m_pending_level,
+                         sizeof(tx_level_snap) - 1);
+            tx_level_snap[sizeof(tx_level_snap) - 1] = '\0';
+            // Walk Remote wrappers under the lock — outside lock would
+            // race against on_remote_level_transition_ack writing
+            // acked_counter on the recv thread (the writer takes m_mu
+            // before calling set_acked_counter, same lock so our read
+            // is serialised).
+            //
+            // No Remote wrapper does NOT mean all acked: the host would send one
+            // LevelTransition and stop, whether it arrived or not. A wrapper
+            // survives level changes, so the loop walks it and only flips all_acked when the ACK
+            // genuinely arrived. To remain safe in the edge case "host
+            // is alone with no Remote yet" (e.g. session active but
+            // peer hasn't yet sent the first pose to trigger auto-
+            // spawn), we count wrappers and treat zero-wrappers as
+            // not-yet-acked so retransmit continues until the peer
+            // shows up.
+            bool any_remote = false;
+            all_acked_snap = true;
+            for (auto& up : m_players) {
+                if (up && up->role() == MtrRemotePlayer::Role::Remote) {
+                    any_remote = true;
+                    if (up->acked_counter() != tx_counter_snap) {
+                        all_acked_snap = false;
+                        break;
+                    }
+                }
+            }
+            if (!any_remote) all_acked_snap = false;
+
+            if (all_acked_snap) {
+                m_pending_transition = false;
+                m_pending_retransmit_remaining = 0;
+                log_fully_acked = true;
+            } else {
+                // Decrement retransmit budget. Budget==0 means we've
+                // tried K=180 pulses (~3 s at 60 Hz sim) without ACK;
+                // give up to avoid spinning forever on a disconnected
+                // peer. MTA's CResource invalidates a stale start via
+                // a new counter; we cap by pulses because a level
+                // transition is one-shot.
+                if (m_pending_retransmit_remaining > 0) {
+                    --m_pending_retransmit_remaining;
+                } else {
+                    retransmit_exhausted   = true;
+                    log_retransmit_giveup  = true;
+                    m_pending_transition   = false;
+                }
+            }
+        }
+    }
+    if (log_fully_acked) {
+        mtr::log::info("[mtr_player_manager] level_transition: counter=%u "
+                       "fully ACKed; emission stops",
+                       static_cast<unsigned>(tx_counter_snap));
+    }
+    if (log_retransmit_giveup) {
+        mtr::log::info("[mtr_player_manager] level_transition: counter=%u "
+                       "retransmit budget exhausted (no ACK in 180 pulses); "
+                       "giving up — peer may be disconnected or behind "
+                       "packet loss",
+                       static_cast<unsigned>(tx_counter_snap));
+    }
+
+    if (net.active()) {
+        // emit the LevelTransition broadcast each pulse
+        // while not all peers have ACKed. Host-only emission. Skip if
+        // the retransmit budget exhausted this tick (handled inside
+        // the locked block above — host gave up logging the warning;
+        // no point sending one final packet here too).
+        if (pending_tx_snap
+            && !all_acked_snap
+            && !retransmit_exhausted
+            && net.mode() == mtr::coop::net::SessionMode::Host) {
+            mtr::coop::net::LevelTransitionBody lt{};
+            lt.player_id          = net.local_wire_id();
+            lt.transition_counter = tx_counter_snap;
+            std::strncpy(lt.level_name, tx_level_snap,
+                         sizeof(lt.level_name) - 1);
+            lt.level_name[sizeof(lt.level_name) - 1] = '\0';
+            uint8_t buf[mtr::coop::net::kLevelTransitionPacketSize];
+            const std::size_t written =
+                mtr::coop::net::encode_level_transition(buf, sizeof(buf), lt);
+            if (written == mtr::coop::net::kLevelTransitionPacketSize) {
+                net.send(buf, written);
+            }
+        }
+    }
+
     if (net.active()) {
         if (void* w = engine_player::engine_wilbur_ptr()) {
             mtr::interp::EntityPose send_pose{};
@@ -379,6 +604,34 @@ void MtrPlayerManager::do_pulse() {
                 if (written == mtr::coop::net::kPoseSnapshotPacketSize) {
                     net.send(buf, written);
                 }
+            }
+        }
+
+        // emit local input on the wire. Same time_ctx counter
+        // as pose; the two streams share a sequence space because they
+        // describe the same player's state at the same sim frame and
+        // either-or out-of-order behaviour for one of them is acceptable
+        // (pose ignores stale; input is last-wins). Capture reads dev_p1
+        // which the engine populated earlier this sim frame via
+        // sub_572340; the read is sim-thread-local (no shared mutex).
+        // Encode + send mirror the pose path: outside any lock so sendto
+        // never stalls under m_mu. Drop the send silently if dev_p1 isn't
+        // yet captured (engine still on title screen / pre-acquire) — a
+        // zero-state packet would mask "we haven't started" with "all
+        // buttons released", which is observationally different on the
+        // receiver side.
+        mtr::coop::controlmapper_dev::P2InputState in{};
+        if (mtr::coop::controlmapper_dev::capture_p1_state(in)) {
+            mtr::coop::net::InputSnapshotBody ibody{};
+            ibody.player_id = net.local_wire_id();
+            ibody.time_ctx  = m_send_input_time_ctx++;
+            std::memcpy(ibody.buttons, in.buttons, sizeof(ibody.buttons));
+            std::memcpy(ibody.analogs, in.analogs, sizeof(ibody.analogs));
+            uint8_t buf[mtr::coop::net::kInputSnapshotPacketSize];
+            const std::size_t written =
+                mtr::coop::net::encode_input_snapshot(buf, sizeof(buf), ibody);
+            if (written == mtr::coop::net::kInputSnapshotPacketSize) {
+                net.send(buf, written);
             }
         }
     }
@@ -461,6 +714,379 @@ void MtrPlayerManager::on_remote_packet(
     (void)out_of_order;
 }
 
+void MtrPlayerManager::on_remote_input(
+    const mtr::coop::net::InputSnapshotBody& body) {
+    const uint8_t  body_player_id = body.player_id;
+    const uint16_t body_time_ctx  = body.time_ctx;
+
+    bool unknown_id_first = false;
+    bool first_input_recv = false;
+
+    {
+        // Holding m_mu across set_pending_input: lock order is consistently
+        // m_mu → m_input_mu in this path. The sim-thread drain path acquires
+        // m_input_mu only (no nesting). set_pending_input is a short memcpy
+        // under m_input_mu, so the m_mu hold time stays bounded.
+        std::scoped_lock lk(m_mu);
+        MtrRemotePlayer* p = by_player_id_locked(body_player_id);
+        if (!p) {
+            // No wrapper for this id yet — same auto-spawn signal as
+            // on_remote_packet. A peer that started by sending input
+            // (rather than pose) still arms the orphan-spawn latch.
+            m_peer_seen.store(true, std::memory_order_relaxed);
+            if (!m_unknown_id_logged_input) {
+                m_unknown_id_logged_input = true;
+                unknown_id_first = true;
+            }
+        } else {
+            const bool accepted =
+                p->set_pending_input(body_time_ctx, body.buttons, body.analogs);
+            if (accepted && !m_first_input_recv_logged) {
+                m_first_input_recv_logged = true;
+                first_input_recv = true;
+            }
+        }
+    }
+    if (first_input_recv) {
+        mtr::log::info("[mtr_player_manager] on_remote_input: first "
+                       "input packet accepted (wire player_id=%u)",
+                       static_cast<unsigned>(body_player_id));
+    }
+    if (unknown_id_first) {
+        mtr::log::info("[mtr_player_manager] on_remote_input: no remote "
+                       "wrapper for wire player_id=%u (dropping; future "
+                       "occurrences silent until a remote is registered)",
+                       static_cast<unsigned>(body_player_id));
+    }
+}
+
+// === level-transition glue =====================================
+
+void MtrPlayerManager::on_load_start_static(const char* level_name) {
+    instance().on_load_start(level_name);
+}
+
+void MtrPlayerManager::on_load_complete_static(const char* level_name) {
+    instance().on_load_complete(level_name);
+}
+
+void MtrPlayerManager::on_load_start(const char* level_name) {
+    // level_hook only invokes this for arguments that pass
+    // is_level_name; we don't need to re-filter here. But we DO need to
+    // short-circuit early on SP / no-coop so the sole observable effect
+    // there is the level_hook's own log line (which is unconditional
+    // and useful for diagnosing stuck loads regardless of coop).
+    auto& net = mtr::coop::net::NetSession::instance();
+    const bool coop_active = net.active();
+
+    // Snapshot work to do outside the lock. The lock is taken for state
+    // mutation; broadcast happens later in do_pulse so the encode/send
+    // cost never sits under m_mu (same discipline as the pose/input
+    // send in do_pulse itself).
+    bool        host_role        = false;
+    uint16_t    counter_snap     = 0;
+    std::size_t invalidated_snap = 0;
+
+    {
+        std::scoped_lock lk(m_mu);
+
+        if (coop_active) {
+            // Engine is about to destroy every entity in the level. The
+            // sidecar map keys + Remote wrappers' engine pointers are
+            // soon-to-be-freed memory. Invalidate (don't erase) so the
+            // wrappers survive for the host's ACK rendezvous + auto-
+            // spawn's rebind path. Engine-side teardown is NOT driven
+            // (the engine destroys entities itself level-wide). See
+            // invalidate_remotes_for_level_change_locked header.
+            invalidated_snap = invalidate_remotes_for_level_change_locked();
+        }
+
+        if (coop_active
+            && net.mode() == mtr::coop::net::SessionMode::Host) {
+            // Host stages a new transition. Bump counter, snapshot
+            // level name, mark pending so do_pulse retransmits each
+            // pulse until every remote ACKs. Wraparound at 0xFFFF — see
+            // remote_pose_packet.h LevelTransitionBody header comment.
+            ++m_transition_counter;
+            std::strncpy(m_pending_level, level_name,
+                         sizeof(m_pending_level) - 1);
+            m_pending_level[sizeof(m_pending_level) - 1] = '\0';
+            m_pending_transition = true;
+            host_role            = true;
+            counter_snap         = m_transition_counter;
+            // Initialise retransmit budget. K=180 pulses ≈ 3 s at 60 Hz
+            // simulation. Decrements once per do_pulse outbound emission
+            // until ACK arrives or budget exhausts.
+            m_pending_retransmit_remaining = 180;
+            // Reset per-peer ACK state on every fresh cycle. A peer
+            // whose previous ACK was the latest possible value
+            // (0xFFFE, say) shouldn't accidentally satisfy the next
+            // counter's gate (0xFFFF would be "never acked", so any
+            // == m_transition_counter comparison would be false anyway,
+            // but explicit reset matches MTA's startCounter idiom and
+            // makes the invariant easy to grep).
+            for (auto& up : m_players) {
+                if (up && up->role() == MtrRemotePlayer::Role::Remote) {
+                    up->reset_acked_counter();
+                }
+            }
+        }
+    }
+
+    if (invalidated_snap > 0) {
+        mtr::log::info("[mtr_player_manager] level_change: invalidated %zu "
+                       "Remote engine pointer(s); wrappers preserved for "
+                       "ACK rendezvous + auto-spawn rebind",
+                       invalidated_snap);
+    }
+    if (host_role) {
+        mtr::log::info("[mtr_player_manager] level_transition: stage "
+                       "counter=%u name=\"%s\" (broadcast begins next pulse)",
+                       static_cast<unsigned>(counter_snap), level_name);
+    } else {
+        mtr::log::info("[mtr_player_manager] on_load_start: name=\"%s\""
+                       " (coop_active=%d)", level_name,
+                       coop_active ? 1 : 0);
+    }
+}
+
+void MtrPlayerManager::on_load_complete(const char* level_name) {
+    auto& net = mtr::coop::net::NetSession::instance();
+    const bool coop_active = net.active();
+    const bool is_client   = (net.mode()
+                              == mtr::coop::net::SessionMode::Client);
+
+    bool send_ack = false;
+    uint16_t ack_counter_snap = 0;
+
+    {
+        std::scoped_lock lk(m_mu);
+        // Clear m_peer_seen so auto-spawn re-arms
+        // on the new level. The first inbound packet on the new map
+        // latches it back to true and the next sim do_pulse fires
+        // try_spawn_p2 once is_in_gameplay() returns true.
+        m_peer_seen.store(false, std::memory_order_relaxed);
+
+        if (coop_active && is_client) {
+            // Client emits exactly one ACK per successfully-applied
+            // transition. Re-transmits are driven by the host: if our
+            // ACK is dropped, the host re-broadcasts the same
+            // LevelTransition, which we recognise as a dedup
+            // (m_last_remote_counter match) and re-ACK from
+            // on_remote_level_transition.
+            //
+            // CRITICAL: use the pinned in-flight counter (if any),
+            // NOT m_last_remote_counter. The recv thread can race-
+            // update m_last_remote_counter between the apply starting
+            // and on_load_complete firing — if a fresh transition N+1
+            // lands mid-apply for N, we'd ACK N+1 here while only N's
+            // engine setter actually ran.
+            //
+            // Fallback to m_last_remote_counter when m_apply_in_flight
+            // is false, which covers the case of on_load_complete
+            // firing for a host-side or SP transition (in those cases
+            // send_ack is unused because is_client is false; but the
+            // defensive fallback keeps the semantics stable if the
+            // role-detection ever changes).
+            send_ack         = true;
+            ack_counter_snap = m_apply_in_flight
+                              ? m_apply_in_flight_counter
+                              : m_last_remote_counter;
+        }
+    }
+
+    if (send_ack) {
+        mtr::coop::net::LevelTransitionAckBody ack{};
+        ack.player_id          = net.local_wire_id();
+        ack.transition_counter = ack_counter_snap;
+        uint8_t buf[mtr::coop::net::kLevelTransitionAckPacketSize];
+        const std::size_t written =
+            mtr::coop::net::encode_level_transition_ack(buf, sizeof(buf),
+                                                        ack);
+        if (written == mtr::coop::net::kLevelTransitionAckPacketSize) {
+            net.send(buf, written);
+        }
+        mtr::log::info("[mtr_player_manager] level_transition: ACK sent "
+                       "counter=%u (level=\"%s\")",
+                       static_cast<unsigned>(ack_counter_snap), level_name);
+    } else {
+        mtr::log::info("[mtr_player_manager] on_load_complete: name=\"%s\""
+                       " (coop_active=%d, peer_seen reset)", level_name,
+                       coop_active ? 1 : 0);
+    }
+}
+
+std::size_t MtrPlayerManager::invalidate_remotes_for_level_change_locked() {
+    // Wrapper-survives-level-change pattern. The engine destroys every
+    // entity in the current level during teardown — our `engine_entity`
+    // pointers become dangling. We MUST clear those pointers. But
+    // erasing the wrapper from m_players +
+    // m_by_engine as well would break two cross-peer invariants:
+    //
+    //   1. Host's retransmit liveness. After erase, the for-each-
+    //      Remote loop in do_pulse walks zero wrappers and the
+    //      all_acked_snap=true short-circuit clears m_pending_transition
+    //      on the very first pulse — host emits ONE LevelTransition
+    //      then stops, regardless of whether the client received it.
+    //
+    //   2. Host's ACK rendezvous. by_player_id_locked in
+    //      on_remote_level_transition_ack returns nullptr after erase
+    //      — every incoming ACK silently misses. Even if (1) were
+    //      fixed, the host could never observe the ACK.
+    //
+    // MTA's analogue (CClientStreamer::SetDimension,
+    // CClientStreamer.cpp:196-221) keeps the CClientPed wrapper alive
+    // and only unstreams the engine ped. Our analogue: keep the
+    // MtrRemotePlayer wrapper in m_players + m_by_engine ABSENT (since
+    // the engine ptr key is dead), null the engine pointer on the
+    // wrapper, and let register_remote re-bind the wrapper on the new
+    // level (register_remote's rebind branch above looks for an
+    // invalidated Remote wrapper by player_id and re-attaches it).
+    //
+    // We do NOT erase the wrapper from m_players. We DO clear m_by_engine
+    // entries for Remote wrappers (the keys are dangling addresses).
+    for (auto it = m_by_engine.begin(); it != m_by_engine.end(); ) {
+        if (it->second
+            && it->second->role() == MtrRemotePlayer::Role::Remote) {
+            it = m_by_engine.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    std::size_t invalidated_count = 0;
+    for (auto& up : m_players) {
+        if (up && up->role() == MtrRemotePlayer::Role::Remote
+            && up->engine_entity() != nullptr) {
+            up->invalidate_engine_entity();
+            ++invalidated_count;
+        }
+    }
+    // No log here — caller (on_load_start) logs the count outside m_mu
+    // per snapshot-then-log discipline.
+    return invalidated_count;
+}
+
+void MtrPlayerManager::on_remote_level_transition(
+    const mtr::coop::net::LevelTransitionBody& body) {
+    auto& net = mtr::coop::net::NetSession::instance();
+    // Host never applies inbound LevelTransition — host IS the authority.
+    // A buggy client emitting one is silently dropped.
+    if (net.mode() != mtr::coop::net::SessionMode::Client) return;
+
+    const uint16_t body_counter = body.transition_counter;
+    // body.level_name has been validated null-terminated within 32 bytes
+    // by parse_level_transition.
+
+    bool first_log   = false;
+    bool need_re_ack = false;
+
+    {
+        std::scoped_lock lk(m_mu);
+
+        if (m_last_remote_counter_valid
+            && body_counter == m_last_remote_counter) {
+            // Dedup: host is retransmitting the same transition. Our
+            // earlier ACK presumably dropped; queue a re-ACK now (from
+            // outside the lock). Don't re-apply — the apply already
+            // ran, or is in flight as m_pending_remote_apply.
+            need_re_ack = true;
+        } else {
+            // Fresh transition. Park for sim-thread drain in do_pulse.
+            // Two recvs in a row before do_pulse drains: last-wins
+            // because we overwrite. That's correct — only the latest
+            // host counter matters.
+            m_last_remote_counter       = body_counter;
+            m_last_remote_counter_valid = true;
+            std::strncpy(m_pending_remote_apply_level, body.level_name,
+                         sizeof(m_pending_remote_apply_level) - 1);
+            m_pending_remote_apply_level[
+                sizeof(m_pending_remote_apply_level) - 1] = '\0';
+            // Store the counter alongside the level name. on_load_
+            // complete's ACK reads this captured value via
+            // m_apply_in_flight_counter — preserves the host-counter
+            // / engine-setter pairing across recv-thread races.
+            m_pending_remote_apply_counter = body_counter;
+            m_pending_remote_apply = true;
+            if (!m_first_level_recv_logged) {
+                m_first_level_recv_logged = true;
+                first_log = true;
+            }
+        }
+    }
+
+    if (first_log) {
+        mtr::log::info("[mtr_player_manager] level_transition: recv "
+                       "counter=%u name=\"%s\" (first; will apply on "
+                       "sim thread)",
+                       static_cast<unsigned>(body_counter),
+                       body.level_name);
+    }
+    if (need_re_ack) {
+        // Re-ACK uses the cached counter (== body_counter == last_remote).
+        mtr::coop::net::LevelTransitionAckBody ack{};
+        ack.player_id          = net.local_wire_id();
+        ack.transition_counter = body_counter;
+        uint8_t buf[mtr::coop::net::kLevelTransitionAckPacketSize];
+        const std::size_t written =
+            mtr::coop::net::encode_level_transition_ack(buf, sizeof(buf),
+                                                        ack);
+        if (written == mtr::coop::net::kLevelTransitionAckPacketSize) {
+            net.send(buf, written);
+        }
+    }
+}
+
+void MtrPlayerManager::on_remote_level_transition_ack(
+    const mtr::coop::net::LevelTransitionAckBody& body) {
+    auto& net = mtr::coop::net::NetSession::instance();
+    // ACKs are host-inbound only. Client receiving an ACK = a buggy
+    // peer; drop.
+    if (net.mode() != mtr::coop::net::SessionMode::Host) return;
+
+    const uint8_t  acker_id  = body.player_id;
+    const uint16_t acked_ctr = body.transition_counter;
+
+    bool first_log = false;
+    bool accepted  = false;
+
+    {
+        std::scoped_lock lk(m_mu);
+        // MTA's CResource::CanPlayerTriggerResourceStart (CResource.cpp:367)
+        // analogue: only the CURRENT cycle's ACKs count. A late ACK
+        // from a prior transition (counter mismatch) is silently
+        // dropped — host moved on; that prior counter is meaningless.
+        if (acked_ctr != m_transition_counter) {
+            // Mismatch is the normal case if a peer is laggy or if the
+            // first transition's ACK arrives after a fast second
+            // transition started. No log — would spam under unstable
+            // network conditions.
+        } else {
+            MtrRemotePlayer* p = by_player_id_locked(acker_id);
+            if (p) {
+                p->set_acked_counter(acked_ctr);
+                accepted = true;
+                if (!m_first_level_ack_logged) {
+                    m_first_level_ack_logged = true;
+                    first_log = true;
+                }
+            }
+            // Unknown id — silent. Could happen if the client ACKed
+            // before the host's auto-spawn registered the remote
+            // wrapper; the next ACK (re-transmitted by the client
+            // after its on_load_complete fires again, or by us re-
+            // sending the LevelTransition) will land cleanly.
+        }
+    }
+
+    if (first_log) {
+        mtr::log::info("[mtr_player_manager] level_transition: first ACK "
+                       "accepted counter=%u from peer_id=%u",
+                       static_cast<unsigned>(acked_ctr),
+                       static_cast<unsigned>(acker_id));
+    }
+    (void)accepted;
+}
+
 void MtrPlayerManager::unregister(MtrRemotePlayer* p) {
     if (!p) return;
     std::unique_ptr<MtrRemotePlayer> condemned;
@@ -492,9 +1118,24 @@ void MtrPlayerManager::unregister(MtrRemotePlayer* p) {
             // second session's diagnostics. Local-player unregister does
             // not arm any of these — leave the flags alone.
             if (was_remote && !has_remote_locked()) {
-                m_first_recv_logged = false;
-                m_unknown_id_logged = false;
+                m_first_recv_logged       = false;
+                m_unknown_id_logged       = false;
+                m_first_input_recv_logged = false;
+                m_unknown_id_logged_input = false;
                 m_peer_seen.store(false, std::memory_order_relaxed);
+                // analogous one-shot latches for the level-
+                // transition stream. A peer-reconnect must re-log the
+                // first level recv / first ACK diagnostics, same
+                // rationale as the pose/input latches.
+                m_first_level_recv_logged   = false;
+                m_first_level_ack_logged    = false;
+                m_last_remote_counter_valid = false;
+                m_last_remote_counter       = 0;
+                m_pending_transition        = false;
+                m_pending_remote_apply      = false;
+                m_apply_in_flight           = false;
+                m_pending_retransmit_remaining = 0;
+                m_transition_counter        = 0;
             }
         }
     }

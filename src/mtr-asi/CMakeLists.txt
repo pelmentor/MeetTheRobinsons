@@ -110,6 +110,7 @@ add_library(mtr-asi SHARED
     src/coop/net/net_session.cpp
     src/coop/input/controlmapper_dev.cpp
     src/coop/input/per_entity_tick_hook.cpp
+    src/coop/level/level_hook.cpp
     src/coop/coop_dual_launch.cpp
     src/cmdline_utils.cpp
     src/save_system.cpp

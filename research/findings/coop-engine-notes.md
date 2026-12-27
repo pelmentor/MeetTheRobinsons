@@ -218,7 +218,7 @@ Size 0x164 (356 B), vtable `0x6A639C` (static). Construction: `0x4ABBA1` (new) -
 
 - ControlMapper singleton vtable 0x6A639C; device pointer at instance+4. `vt[3]` = Tick (once per sim frame, caller 0x56F361, outside any entity tick), `vt[4]` GetAnalog 0x56E8D0, `vt[5]` WasButtonJustPressed 0x56E940.
 - Device (vtable 0x6C80B8): 18 (previous, current) button byte pairs +0x0C..0x2F; analog floats at +0x34..+0x40; mode-flag dword +0xB4 (non-zero enables synthetic fallback 0x41A620/0x41A5E0); pointer at +0xCC to static subdevice 0x71AD1C (vtable 0x6C8368); DirectInput scancode keymap +0xC0..0x130; ten 20-byte subdevice descriptors from +0x148. Poll-and-write function: 0x572340.
-- Per-player routing: clone the device (4096 bytes), zero +0x0C..0x43 and dword +0xB4, and swap instance+4 around `0x5AD9B0` for the second wilbur, restoring under `__finally`. The engine does not poll the clone. `write_p2_state` fills it, but nothing calls it: input is not replicated.
+- Per-player routing: clone the device (4096 bytes), zero +0x0C..0x43 and dword +0xB4, and swap instance+4 around `0x5AD9B0` for the second wilbur, restoring under `__finally`. The engine does not poll the clone. `write_p2_state` fills it from the peer's input packets (below).
 - Player index = order of creation through 0x48E030 (two slots).
 - DirectInput: the mod forces NONEXCLUSIVE|BACKGROUND (EXCLUSIVE|BACKGROUND is rejected for keyboards). Mouse state is zeroed for an unfocused window once a screen exists (zero mouse during splash hangs init); the keyboard is shared by both instances.
 
@@ -250,8 +250,23 @@ Size 0x164 (356 B), vtable `0x6A639C` (static). Construction: `0x4ABBA1` (new) -
 
 - Flags: `-mtrasi-coop-host PORT` (binds 0.0.0.0, learns the peer from the first datagram), `-mtrasi-coop-connect IP:PORT` (connected UDP socket). One peer; wire id host 0, client 1.
 - Winsock UDP, receive thread with 250 ms timeout; the callback must be set before start. Sends happen on the sim thread, outside the player-manager lock.
-- Protocol version 2, little-endian, magic 0x4F43524D: header 8 bytes (magic, u16 version, u8 type, pad), pose body 52 bytes (u8 player id, pad, u16 sequence, pos[3], rot[9]). Only type 1 (pose) exists. Sent every sim tick (60 Hz).
+- Protocol version 4, little-endian, magic 0x4F43524D: header 8 bytes (magic, u16 version, u8 type, pad), pose body 52 bytes (u8 player id, pad, u16 sequence, pos[3], rot[9]). Types: 1 pose, 2 input, 3 level transition, 4 level transition ACK. Pose and input are sent every sim tick (60 Hz).
 - `MtrRemotePlayer` (network/interpolation state) wraps the engine entity; it interpolates between the last two snapshots, stamped with local receive time. A remote avatar is spawned automatically once a packet arrives and the game is in gameplay.
+
+### Input replication
+
+- Exists in code; the path to the second player has not been verified over a LAN session.
+- Body: player id, pad, u16 sequence (its own stream), 18 current button bytes, 4 analog floats, read from player one's device.
+- The receiver keeps one pending state, last one wins, and writes it into the clone just before the swap for that avatar's tick, so the previous/current pair shifts once per tick. A press and release that both arrive between two ticks are lost. MTA queues keysyncs instead (`CClientPed::UpdateKeysync`, `CClientPed.cpp:3530`).
+- Open: aim direction is not sent (only body rotation, with the pose); whether weapon switching goes through these bytes is unknown.
+
+### Level transitions
+
+- Exists in code; not verified over a LAN session.
+- One hook, on the state setter `0x524380` (`state_machine_set_next_state`). Its argument is either a small state code or a pointer to a name, so it is filtered by pointer range (0x00400000 up) and an SEH-guarded compare against the level list.
+- `level_manager_tick` `0x415600` is vtable-dispatched and a detour on it never fires. The branch there on `*(LevelManager+3348)` calls the level teardown `0x40CA20`, so it is not a load-complete signal. "Load complete" is therefore reported right after the setter returns.
+- The host decides: a client's own level request is suppressed. The host resends the transition each tick until the ACK with the same counter arrives, at most 180 ticks. The avatar's wrapper survives the change; its entity pointer is dropped and rebound after the next spawn.
+- Not known: whether save loading, or the script's level switch, goes through the same setter.
 
 ## Built-in replication remnants
 
@@ -276,7 +291,7 @@ Size 0x164 (356 B), vtable `0x6A639C` (static). Construction: `0x4ABBA1` (new) -
 
 - Registry cloning happens only with `-mtrasi-coop-mirror-registry`; a session without it spawns an avatar that has only ControlMapper.
 - The receiver's last sequence starts at 0xFFFF and rejects a delta of 32768 or more, so a first packet with a high sequence (peer joining late) is dropped until the counter wraps.
-- No disconnect or level-change handling: nothing calls the manager's `unregister` or the registry's `unregister_instance`, so entity pointers dangle and both player-index slots stay taken. Avatar destruction via `vt[0]` has never run.
+- No disconnect handling: nothing calls the manager's `unregister` or the registry's `unregister_instance`, so both player-index slots stay taken. A level change drops the manager's entity pointers, not the registry's. Avatar destruction via `vt[0]` has never run.
 - A failing automatic spawn is retried every sim tick.
 - The mouse focus gate also starves the mod's own mouse features (middle-click teleport, picker) in an unfocused window.
 - Device clone bytes +0x44..+0xB3 keep player one's values.

@@ -201,8 +201,8 @@ This comes after input replication.
 The code has UDP transport for player pose with interpolation on the
 receiving side, the second-wilbur orphan with its keep-alive fixes
 (`coop_registry_mirror`, `coop_vibrate_route`), and a dev-pointer swap
-for per-player input. No remote input is replicated yet: the P2 input
-write has no caller.
+for per-player input. Input replication and host-driven level transitions
+exist in code; neither is verified over a LAN session.
 
 ### Future scope-creep checks
 

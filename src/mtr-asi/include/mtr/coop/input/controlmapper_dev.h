@@ -82,25 +82,29 @@ struct PollProbeStats {
 };
 PollProbeStats poll_probe_stats();
 
-// === P2 input write (network thread) ============================
+// === P2 input write (sim thread, via deferred-queue drain) ======
 //
-// Called by the network thread when a P2 input snapshot arrives. Writes
-// 18 button "curr" bytes (with engine's prev/curr cycle preserved) and 4
-// analog axis floats into dev_p2's per-frame state region. Trade-off vs
-// MTA's full-struct memcpy at multiplayer_keysync.cpp:325 — we write only
-// the per-frame fields, leaving keymap and subdevice pointers untouched
-// (cheaper, and avoids writing to engine-owned regions of dev_p2).
+// Called from the sim thread only, via MtrRemotePlayer::drain_pending_input
+// inside per_entity_tick_hook PRE — immediately BEFORE swap_to_player(idx)
+// for idx>=1. The recv thread never calls this directly: it stores the
+// peer's snapshot in MtrRemotePlayer::m_pending_input under m_input_mu, and
+// the sim thread drains that buffer here at the correct per-frame boundary.
+// One application per orphan tick, so the engine's CM::vt[5] prev/curr
+// edge-detect cycle on dev_p2 stays consistent regardless of network jitter.
 //
-// Thread safety: writes are to dev_p2 which is our heap allocation. The
-// sim thread reads dev_p2 only inside the per-entity-tick swap window;
-// writes from the network thread outside that window are safe. A write
-// arriving during a sim-thread read of the same float field gives a torn
-// read of one snapshot (recovers next frame, snapshot protocol is fully
-// idempotent). Single-byte button writes are atomic on x86.
+// Writes 18 button "curr" bytes (with prev←curr shift internally so
+// WasButtonJustPressed keeps detecting edges) and 4 analog axis floats
+// into dev_p2's per-frame state region. Trade-off vs MTA's full-struct
+// memcpy at multiplayer_keysync.cpp:325 — we write only the per-frame
+// fields, leaving keymap and subdevice pointers untouched (cheaper, and
+// avoids writing to engine-owned regions of dev_p2).
 //
-// Currently a stub: writes the inputs but no remote caller is
-// wired yet (no network protocol for P2 input has been designed). See
-// research/findings/coop-engine-notes.md (input).
+// Thread safety: single-threaded write context (sim thread only) means
+// no concurrent writes to dev_p2 fields. The engine's own poll-fn at
+// sub_572340 may also fire against dev_p2 on its global poll pass each
+// sim frame (when the swap has already pinned *(instance+4)=dev_p2 for
+// the orphan's tick window) — but that's outside this function's scope
+// and is mitigated by drain-before-swap ordering in per_entity_tick_hook.
 struct P2InputState {
     // 18 button-state "curr" bytes, written to dev_p2+0x0D + 2*i for i=0..17.
     // The engine's prev/curr cycle (used by CM::vt[5] = WasButtonJustPressed
@@ -115,5 +119,26 @@ struct P2InputState {
     float   analogs[4];
 };
 void write_p2_state(const P2InputState& s);
+
+// === P1 input capture (sim thread) ==============================
+//
+// Reads the engine's live dev_p1 per-frame state and fills `out` so the
+// network thread can send it to the peer. Mirrors the field set written
+// by `write_p2_state` (18 button "curr" bytes + 4 analog floats) so the
+// wire format is symmetric — the sender's capture matches what the
+// receiver applies. SEH-guarded against dev_p1 disappearing or being
+// freed under us.
+//
+// Returns true on success and fills `out`. Returns false if the engine
+// hasn't yet captured dev_p1 (e.g. main menu / pre-first-tick) — the
+// caller should drop this packet rather than send zero state, because
+// "no input" and "no capture" are semantically distinct (the latter
+// means we haven't yet observed the engine acquire its input device).
+//
+// Thread safety: reads only. The sim thread is the only writer to dev_p1
+// (engine's poll-fn at sub_572340). When this is called from the same
+// sim-thread context (MtrPlayerManager::do_pulse, sim_decouple POST hook
+// at end of frame), there is no overlap with the poll-fn write window.
+bool capture_p1_state(P2InputState& out);
 
 } // namespace mtr::coop::controlmapper_dev

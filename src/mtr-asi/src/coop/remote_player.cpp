@@ -116,6 +116,91 @@ void MtrRemotePlayer::push_interp_snapshot_at(const float pos[3],
     ++m_interp_pushes;
 }
 
+bool MtrRemotePlayer::set_pending_input(uint16_t time_ctx,
+                                        const uint8_t buttons[18],
+                                        const float   analogs[4]) {
+    // Local players never receive remote input — the engine owns their
+    // input via the hardware DI path. Drop silently rather than crowding
+    // the lock-acquire path with a runtime check inside it.
+    if (m_role != Role::Remote) return false;
+
+    std::scoped_lock lk(m_input_mu);
+
+    // Per-stream modular out-of-order gate, identical semantics to the
+    // pose stream's gate in MtrPlayerManager::on_remote_packet:
+    //   delta = (uint16_t)(incoming - last); accept iff delta < 32768.
+    // m_last_input_ctx defaults to 0xFFFF so the first packet (any
+    // value 0..32767) passes via wrap. A delayed UDP datagram landing
+    // after a fresher one has been received gets dropped — preserves
+    // the last-wins semantics of the pending buffer.
+    const uint16_t delta =
+        static_cast<uint16_t>(time_ctx - m_last_input_ctx);
+    if (delta >= 32768) return false;
+    m_last_input_ctx = time_ctx;
+
+    std::memcpy(m_pending_input.buttons, buttons,
+                sizeof(m_pending_input.buttons));
+    std::memcpy(m_pending_input.analogs, analogs,
+                sizeof(m_pending_input.analogs));
+    m_has_pending = true;
+    ++m_input_recvs;
+    return true;
+}
+
+bool MtrRemotePlayer::drain_pending_input() {
+    if (m_role != Role::Remote) return false;
+
+    mtr::coop::controlmapper_dev::P2InputState snapshot{};
+    {
+        std::scoped_lock lk(m_input_mu);
+        if (!m_has_pending) return false;
+        snapshot       = m_pending_input;
+        m_has_pending  = false;
+    }
+    mtr::coop::controlmapper_dev::write_p2_state(snapshot);
+    ++m_input_applied;
+    return true;
+}
+
+void MtrRemotePlayer::invalidate_engine_entity() noexcept {
+    // Drop the pointer + the owns-engine flag silently. Caller (manager
+    // on_load_start handler) is responsible for clearing the
+    // m_by_engine sidecar map entry under m_mu before this point;
+    // doing it from here would require this wrapper to hold a back-
+    // pointer to the manager, breaking the wrapper's narrow
+    // surface. The wrapper just makes itself "not pointing at an
+    // engine entity anymore" — the manager handles the registry side.
+    m_engine_entity = nullptr;
+    m_owns_engine   = false;
+    // Also invalidate interp snapshots: any in-flight prev/curr
+    // refer to a position in the level the engine is destroying. A
+    // future push_interp_snapshot after the orphan re-spawns will
+    // re-prime cleanly.
+    m_prev_snap.valid = false;
+    m_curr_snap.valid = false;
+    // Disable interp until rebind. Without this, the next do_pulse
+    // would walk past the m_interp_enabled guard, hit the m_engine_
+    // entity-null check, and waste a return-early every tick until
+    // someone (manager) flipped the flag.
+    m_interp_enabled = false;
+}
+
+void MtrRemotePlayer::rebind_engine_entity(void* engine_entity,
+                                            bool  owns_engine) noexcept {
+    // Restores the engine-side hookup. Does NOT touch protocol state
+    // (m_acked_counter, m_last_input_ctx, m_last_time_ctx, etc.) —
+    // those persist across the rebind because the wrapper as an MTA-
+    // style CClientPed analogue outlives any single engine ped. interp
+    // re-enables; first push_interp_snapshot_at after rebind will
+    // re-prime curr_snap cleanly.
+    m_engine_entity  = engine_entity;
+    m_owns_engine    = owns_engine;
+    m_interp_enabled = true;
+    // Leave prev/curr snapshots invalidated (set in invalidate_engine_
+    // entity). The receiver will re-stamp them via push_interp_snapshot
+    // on first inbound pose for this id on the new level.
+}
+
 void MtrRemotePlayer::destroy_engine_entity_seh() {
     if (!m_engine_entity) return;
     if (!m_owns_engine) {

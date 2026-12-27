@@ -492,6 +492,36 @@ PollProbeStats poll_probe_stats() {
     return s;
 }
 
+bool capture_p1_state(P2InputState& out) {
+    const uint32_t dp1 = g_dev_p1.load(std::memory_order_acquire);
+    if (!dp1) return false;  // engine hasn't captured the input device yet
+
+    auto* p1 = reinterpret_cast<const uint8_t*>(dp1);
+
+    // Mirror the read schedule of CM::vt[4] (GetAnalog) and CM::vt[5]
+    // (WasButtonJustPressed): "curr" byte at dev+0x0D + 2*i for buttons,
+    // float at dev+0x34 + 4*i for analogs. Single sim-thread read context
+    // — the engine's poll-fn at sub_572340 only writes from inside the
+    // sim aggregator, and this function is called from the sim_decouple
+    // POST hook after that frame's poll has completed.
+    __try {
+        for (int i = 0; i < 18; ++i) {
+            out.buttons[i] = p1[0x0D + 2 * i];
+        }
+        for (int i = 0; i < 4; ++i) {
+            out.analogs[i] =
+                *reinterpret_cast<const float*>(p1 + 0x34 + 4 * i);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        // dev_p1 is engine memory; the engine has owned it stably since
+        // capture in try_capture, so a fault here is "should never happen".
+        // Defensive: return false so the caller drops the packet rather
+        // than sending half-captured state.
+        return false;
+    }
+    return true;
+}
+
 void write_p2_state(const P2InputState& s) {
     const uint32_t dp2 = g_dev_p2.load(std::memory_order_acquire);
     if (!dp2) return;  // capture / alloc failed; nothing to write into

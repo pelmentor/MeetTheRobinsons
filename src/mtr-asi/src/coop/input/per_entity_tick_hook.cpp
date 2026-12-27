@@ -5,6 +5,8 @@
 #include "mtr/coop/input/per_entity_tick_hook.h"
 
 #include "mtr/coop/input/controlmapper_dev.h"
+#include "mtr/coop/remote_player.h"
+#include "mtr/coop/remote_player_manager.h"
 #include "mtr/protagonist_registry.h"
 
 #include <windows.h>
@@ -85,6 +87,27 @@ void* __fastcall hook_walker(void* this_, void* edx_dummy) {
     // (ReturnContextToLocalPlayer) + :595-624 (abort path restore).
     void* result = nullptr;
     if (idx >= 0) {
+        // for remote players (idx >= 1), drain any pending
+        // input snapshot from the recv thread into dev_p2 BEFORE we swap
+        // *(instance+4) to dev_p2. This ensures the wilbur's components
+        // read fresh peer input during their tick, not stale state from
+        // the previous frame. The drain is exactly-once per orphan tick
+        // (last-wins on the pending buffer) so the engine's prev/curr
+        // edge-detect cycle in CM::vt[5] stays consistent regardless of
+        // network jitter. MTA precedent: CClientPad::ApplyPuresyncData
+        // drains a per-player buffer once per sim frame.
+        //
+        // Lookup is by engine entity; bounded by O(1) sidecar hash. If
+        // the wrapper doesn't exist yet (transition window between
+        // protagonist registration and MtrRemotePlayer registration),
+        // we ship the orphan tick with whatever dev_p2 holds — idle on
+        // the first frame, last-applied on subsequent frames.
+        if (idx >= 1) {
+            if (auto* p = mtr::coop::MtrPlayerManager::instance()
+                              .by_engine_entity(this_)) {
+                p->drain_pending_input();
+            }
+        }
         mtr::coop::controlmapper_dev::swap_to_player(idx);
         __try {
             result = g_tramp(this_, edx_dummy);
